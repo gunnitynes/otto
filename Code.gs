@@ -79,14 +79,14 @@ function list_() {
   const hit = cache.get('list');
   if (hit) return JSON.parse(hit);
   const out = [];
-  walk_(root_(), '', (file, path) => out.push({
+  walk_(root_(), '', (file, path) => out.push(Object.assign({
     id: file.getId(),
     name: file.getName(),
     type: file.getMimeType(),
     path: path,
     size: file.getSize(),
     t: file.getDateCreated().getTime()
-  }));
+  }, meta_(file))));
   out.sort((a, b) => a.t - b.t);
   const text = JSON.stringify(out);
   if (text.length < 95000) cache.put('list', text, 60);
@@ -116,6 +116,7 @@ function doPost(e) {
     if (req.op === 'start') return json_(start_(req));
     if (req.op === 'piece') return json_(piece_(req));
     if (req.op === 'status') return json_(status_(req));
+    if (req.op === 'meta') return json_(setMeta_(req));
     if (!req.name || !req.data) return json_({ ok: false, error: 'missing file' });
 
     const bytes = Utilities.base64Decode(req.data);
@@ -131,6 +132,42 @@ function doPost(e) {
   } catch (err) {
     return json_({ ok: false, error: String(err) });
   }
+}
+
+// ---- band and release year for songs ----------------------------------------
+// Kept as a small JSON note in the Drive file's description.
+const AUDIO_NAME = /\.(mp3|m4a|wav|aiff?|flac|ogg|oga|opus|aac)$/i;
+
+function meta_(file) {
+  const d = file.getDescription();
+  if (!d || d.charAt(0) !== '{') return {};
+  try {
+    const m = JSON.parse(d), out = {};
+    if (m.band) out.band = String(m.band);
+    if (m.year) out.year = String(m.year);
+    return out;
+  } catch (e) { return {}; }
+}
+
+function setMeta_(req) {
+  const band = String(req.band || '').replace(/[\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const year = String(req.year || '').trim();
+  if (year && !/^(1[89]|20)\d\d$/.test(year)) return { ok: false, error: 'bad year' };
+  const ids = Array.isArray(req.ids) ? req.ids.slice(0, 500) : [];
+  if (!ids.length) return { ok: false, error: 'no files' };
+  const note = band || year ? JSON.stringify({ band: band, year: year }) : '';
+  let n = 0;
+  for (const id of ids) {
+    try {
+      const f = DriveApp.getFileById(String(id));
+      const audio = /^audio\//.test(f.getMimeType()) || AUDIO_NAME.test(f.getName());
+      if (f.isTrashed() || !audio || !inside_(f)) continue;
+      f.setDescription(note);
+      n++;
+    } catch (e) {}
+  }
+  CacheService.getScriptCache().remove('list');
+  return { ok: true, saved: n };
 }
 
 // ---- big files, in pieces ----------------------------------------------------
