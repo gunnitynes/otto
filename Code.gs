@@ -39,7 +39,7 @@ function shareAll() {
 
 function doGet(e) {
   const p = (e && e.parameter) || {};
-  if (p.list) return json_({ ok: true, files: list_() });
+  if (p.list) return json_({ ok: true, files: list_(), albums: albums_() });
   if (p.file) return serve_(p.file);
   return json_({ ok: true, app: 'otto' });
 }
@@ -117,6 +117,7 @@ function doPost(e) {
     if (req.op === 'piece') return json_(piece_(req));
     if (req.op === 'status') return json_(status_(req));
     if (req.op === 'meta') return json_(setMeta_(req));
+    if (req.op === 'album') return json_(setAlbum_(req));
     if (!req.name || !req.data) return json_({ ok: false, error: 'missing file' });
 
     const bytes = Utilities.base64Decode(req.data);
@@ -168,6 +169,43 @@ function setMeta_(req) {
   }
   CacheService.getScriptCache().remove('list');
   return { ok: true, saved: n };
+}
+
+// ---- album details: band members and where it was recorded -------------------
+// One script property per album, keyed by band (lower case) and year, like the gallery groups them.
+const oneLine_ = (v, n) => String(v || '').replace(/[\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
+const albumKey_ = (band, year) => 'album:' + oneLine_(band, 120).toLowerCase() + '|' + oneLine_(year, 4);
+
+function albums_() {
+  const all = PropertiesService.getScriptProperties().getProperties(), out = {};
+  for (const k in all) {
+    if (k.indexOf('album:') !== 0) continue;
+    try { out[k.slice(6)] = JSON.parse(all[k]); } catch (e) {}
+  }
+  return out;
+}
+
+function setAlbum_(req) {
+  const band = oneLine_(req.band, 120), year = oneLine_(req.year, 4);
+  if (!band) return { ok: false, error: 'no band' };
+  if (year && !/^(1[89]|20)\d\d$/.test(year)) return { ok: false, error: 'bad year' };
+  const members = String(req.members || '').split('\n').map(l => oneLine_(l, 160)).filter(Boolean).slice(0, 40);
+  const place = oneLine_(req.place, 300);
+  const props = PropertiesService.getScriptProperties();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    // A renamed album takes its details along.
+    if (req.oldBand) {
+      const old = albumKey_(req.oldBand, req.oldYear);
+      if (old !== albumKey_(band, year)) props.deleteProperty(old);
+    }
+    if (members.length || place) props.setProperty(albumKey_(band, year), JSON.stringify({ members: members, place: place }));
+    else props.deleteProperty(albumKey_(band, year));
+  } finally {
+    lock.releaseLock();
+  }
+  return { ok: true };
 }
 
 // ---- big files, in pieces ----------------------------------------------------
