@@ -78,7 +78,7 @@ function list_() {
   const cache = CacheService.getScriptCache();
   const hit = cache.get('list');
   if (hit) return JSON.parse(hit);
-  const out = [];
+  const out = [], folders = [];
   walk_(root_(), '', (file, path) => out.push(Object.assign({
     id: file.getId(),
     name: file.getName(),
@@ -86,14 +86,18 @@ function list_() {
     path: path,
     size: file.getSize(),
     t: file.getDateCreated().getTime()
-  }, meta_(file))));
+  }, meta_(file))), folders);
+  // Picture sizes, so the gallery can hold each tile's space before the picture arrives.
+  const dims = dims_(folders);
+  for (const f of out) if (dims[f.id]) { f.w = dims[f.id][0]; f.h = dims[f.id][1]; }
   out.sort((a, b) => a.t - b.t);
   const text = JSON.stringify(out);
   if (text.length < 95000) cache.put('list', text, 60);
   return out;
 }
 
-function walk_(folder, path, fn) {
+function walk_(folder, path, fn, ids) {
+  if (ids) ids.push(folder.getId());
   const files = folder.getFiles();
   while (files.hasNext()) {
     const f = files.next();
@@ -102,7 +106,7 @@ function walk_(folder, path, fn) {
   const subs = folder.getFolders();
   while (subs.hasNext()) {
     const d = subs.next();
-    if (!d.isTrashed()) walk_(d, path ? path + '/' + d.getName() : d.getName(), fn);
+    if (!d.isTrashed()) walk_(d, path ? path + '/' + d.getName() : d.getName(), fn, ids);
   }
 }
 
@@ -209,6 +213,34 @@ function setAlbum_(req) {
 }
 
 // ---- big files, in pieces ----------------------------------------------------
+// Width and height of every photo and video in these folders (one Drive request per folder).
+// Turned the right way up for phone photos; empty if Drive won't say.
+function dims_(folderIds) {
+  const out = {};
+  try {
+    const token = ScriptApp.getOAuthToken();
+    for (const id of folderIds) {
+      let page = '';
+      do {
+        const q = encodeURIComponent("'" + id + "' in parents and trashed = false");
+        const r = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files?pageSize=1000&q=' + q +
+          '&fields=nextPageToken,files(id,imageMediaMetadata(width,height,rotation),videoMediaMetadata(width,height))' +
+          (page ? '&pageToken=' + encodeURIComponent(page) : ''),
+          { headers: { Authorization: 'Bearer ' + token }, muteHttpExceptions: true });
+        if (r.getResponseCode() !== 200) break;
+        const j = JSON.parse(r.getContentText());
+        for (const f of j.files || []) {
+          const m = f.imageMediaMetadata || f.videoMediaMetadata;
+          if (!m || !(m.width > 0) || !(m.height > 0)) continue;
+          out[f.id] = (m.rotation === 1 || m.rotation === 3) ? [m.height, m.width] : [m.width, m.height];
+        }
+        page = j.nextPageToken || '';
+      } while (page);
+    }
+  } catch (e) {}
+  return out;
+}
+
 function start_(req) {
   const size = Number(req.size);
   if (!req.name || !(size > 0) || size > BIG_MAX) return { ok: false, error: 'bad size' };
