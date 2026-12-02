@@ -90,6 +90,9 @@ function list_() {
   // Picture sizes, so the gallery can hold each tile's space before the picture arrives.
   const dims = dims_(folders);
   for (const f of out) if (dims[f.id]) { f.w = dims[f.id][0]; f.h = dims[f.id][1]; }
+  // A file whose upload ended without the last check-in here was never shared; share it now,
+  // or the gallery can't show it.
+  for (const id of dims.unshared) share_(DriveApp.getFileById(id));
   out.sort((a, b) => a.t - b.t);
   const text = JSON.stringify(out);
   if (text.length < 95000) cache.put('list', text, 60);
@@ -217,6 +220,7 @@ function setAlbum_(req) {
 // Turned the right way up for phone photos; empty if Drive won't say.
 function dims_(folderIds) {
   const out = {};
+  Object.defineProperty(out, 'unshared', { value: [] });
   try {
     const token = ScriptApp.getOAuthToken();
     for (const id of folderIds) {
@@ -224,12 +228,13 @@ function dims_(folderIds) {
       do {
         const q = encodeURIComponent("'" + id + "' in parents and trashed = false");
         const r = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files?pageSize=1000&q=' + q +
-          '&fields=nextPageToken,files(id,imageMediaMetadata(width,height,rotation),videoMediaMetadata(width,height))' +
+          '&fields=nextPageToken,files(id,shared,imageMediaMetadata(width,height,rotation),videoMediaMetadata(width,height))' +
           (page ? '&pageToken=' + encodeURIComponent(page) : ''),
           { headers: { Authorization: 'Bearer ' + token }, muteHttpExceptions: true });
         if (r.getResponseCode() !== 200) break;
         const j = JSON.parse(r.getContentText());
         for (const f of j.files || []) {
+          if (f.shared === false) out.unshared.push(f.id);
           const m = f.imageMediaMetadata || f.videoMediaMetadata;
           if (!m || !(m.width > 0) || !(m.height > 0)) continue;
           out[f.id] = (m.rotation === 1 || m.rotation === 3) ? [m.height, m.width] : [m.width, m.height];
