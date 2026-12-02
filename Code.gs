@@ -89,7 +89,7 @@ function list_() {
   }, meta_(file))), folders);
   // Picture sizes, so the gallery can hold each tile's space before the picture arrives.
   const dims = dims_(folders);
-  for (const f of out) if (dims[f.id]) { f.w = dims[f.id][0]; f.h = dims[f.id][1]; }
+  for (const f of out) if (dims[f.id]) { f.w = dims[f.id][0]; f.h = dims[f.id][1]; if (dims[f.id][2]) f.taken = dims[f.id][2]; }
   // A file whose upload ended without the last check-in here was never shared; share it now,
   // or the gallery can't show it.
   for (const id of dims.unshared) share_(DriveApp.getFileById(id));
@@ -228,7 +228,7 @@ function dims_(folderIds) {
       do {
         const q = encodeURIComponent("'" + id + "' in parents and trashed = false");
         const r = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files?pageSize=1000&q=' + q +
-          '&fields=nextPageToken,files(id,shared,imageMediaMetadata(width,height,rotation),videoMediaMetadata(width,height))' +
+          '&fields=nextPageToken,files(id,shared,imageMediaMetadata(width,height,rotation,time,cameraModel),videoMediaMetadata(width,height))' +
           (page ? '&pageToken=' + encodeURIComponent(page) : ''),
           { headers: { Authorization: 'Bearer ' + token }, muteHttpExceptions: true });
         if (r.getResponseCode() !== 200) break;
@@ -238,6 +238,8 @@ function dims_(folderIds) {
           const m = f.imageMediaMetadata || f.videoMediaMetadata;
           if (!m || !(m.width > 0) || !(m.height > 0)) continue;
           out[f.id] = (m.rotation === 1 || m.rotation === 3) ? [m.height, m.width] : [m.width, m.height];
+          // When the camera wrote down when the picture was taken ("2004:07:02 14:33:00"), and with what.
+          if (m.time) out[f.id].push(m.time + (m.cameraModel ? ' | ' + m.cameraModel : ''));
         }
         page = j.nextPageToken || '';
       } while (page);
