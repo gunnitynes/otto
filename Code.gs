@@ -125,6 +125,7 @@ function doPost(e) {
     if (req.op === 'status') return json_(status_(req));
     if (req.op === 'meta') return json_(setMeta_(req));
     if (req.op === 'album') return json_(setAlbum_(req));
+    if (req.op === 'cover') return json_(setCover_(req));
     if (!req.name || !req.data) return json_({ ok: false, error: 'missing file' });
 
     const bytes = Utilities.base64Decode(req.data);
@@ -202,17 +203,72 @@ function setAlbum_(req) {
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
-    // A renamed album takes its details along.
+    const key = albumKey_(band, year);
+    let cover = coverIn_(props.getProperty(key));
+    // A renamed album takes its details (and its cover) along.
     if (req.oldBand) {
       const old = albumKey_(req.oldBand, req.oldYear);
-      if (old !== albumKey_(band, year)) props.deleteProperty(old);
+      if (old !== key) { cover = cover || coverIn_(props.getProperty(old)); props.deleteProperty(old); }
     }
-    if (members.length || place) props.setProperty(albumKey_(band, year), JSON.stringify({ members: members, place: place }));
-    else props.deleteProperty(albumKey_(band, year));
+    const info = { members: members, place: place };
+    if (cover) info.cover = cover;
+    if (members.length || place || cover) props.setProperty(key, JSON.stringify(info));
+    else props.deleteProperty(key);
   } finally {
     lock.releaseLock();
   }
   return { ok: true };
+}
+
+function coverIn_(text) {
+  try { return (text && JSON.parse(text).cover) || ''; } catch (e) { return ''; }
+}
+
+// An album cover, chosen by anyone on the gallery page. Kept in its own Drive folder (beside
+// "otto", not inside it, so covers don't show up among the photos). A replaced cover stays in
+// that folder; only the album's pointer moves to the new one.
+const COVER_MAX = 8 * 1024 * 1024;
+function setCover_(req) {
+  const band = oneLine_(req.band, 120), year = oneLine_(req.year, 4);
+  if (!band) return { ok: false, error: 'no band' };
+  if (year && !/^(1[89]|20)\d\d$/.test(year)) return { ok: false, error: 'bad year' };
+  const bytes = Utilities.base64Decode(req.data || '');
+  if (!bytes.length || bytes.length > COVER_MAX) return { ok: false, error: 'size' };
+  const h = i => (bytes[i] + 256) % 256;
+  const jpeg = h(0) === 0xFF && h(1) === 0xD8 && h(2) === 0xFF;
+  const png = h(0) === 0x89 && h(1) === 0x50 && h(2) === 0x4E && h(3) === 0x47;
+  if (!jpeg && !png) return { ok: false, error: 'not a picture' };
+  const name = clean_(band + (year ? ' ' + year : '')) + (jpeg ? '.jpg' : '.png');
+  const file = coversFolder_().createFile(Utilities.newBlob(bytes, jpeg ? 'image/jpeg' : 'image/png', name));
+  share_(file);
+  const props = PropertiesService.getScriptProperties();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const key = albumKey_(band, year);
+    let info = {};
+    try { info = JSON.parse(props.getProperty(key) || '{}') || {}; } catch (e) {}
+    info.members = info.members || [];
+    info.place = info.place || '';
+    info.cover = file.getId();
+    props.setProperty(key, JSON.stringify(info));
+  } finally {
+    lock.releaseLock();
+  }
+  return { ok: true, id: file.getId() };
+}
+function coversFolder_() {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('COVERS_ID');
+  if (id) {
+    try {
+      const f = DriveApp.getFolderById(id);
+      if (!f.isTrashed()) return f;
+    } catch (e) {}
+  }
+  const f = DriveApp.createFolder(FOLDER_NAME + ' – plötuumslög');
+  props.setProperty('COVERS_ID', f.getId());
+  return f;
 }
 
 // ---- big files, in pieces ----------------------------------------------------
