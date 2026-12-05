@@ -120,13 +120,21 @@ function share_(file) {
 function doPost(e) {
   try {
     const req = JSON.parse(e.postData.contents);
-    if (req.op === 'start') return json_(start_(req));
+    if (req.op === 'code') return json_(sendCode_(req));
+    if (req.op === 'verify') return json_(verify_(req));
+    if (req.op === 'start') {
+      const who = passOf_(req.pass);
+      if (!who) return json_({ ok: false, error: 'pass' });
+      return json_(start_(req, who));
+    }
     if (req.op === 'piece') return json_(piece_(req));
     if (req.op === 'status') return json_(status_(req));
     if (req.op === 'meta') return json_(setMeta_(req));
     if (req.op === 'album') return json_(setAlbum_(req));
     if (req.op === 'cover') return json_(setCover_(req));
     if (!req.name || !req.data) return json_({ ok: false, error: 'missing file' });
+    const who = passOf_(req.pass);
+    if (!who) return json_({ ok: false, error: 'pass' });
 
     const bytes = Utilities.base64Decode(req.data);
     if (bytes.length > MAX_BYTES) return json_({ ok: false, error: 'too large' });
@@ -136,6 +144,7 @@ function doPost(e) {
     const blob = Utilities.newBlob(bytes, req.type || 'application/octet-stream', clean_(req.name));
     const file = folder.createFile(blob);
     share_(file);
+    logUpload_(who, req.path, file);
     CacheService.getScriptCache().remove('list');
     return json_({ ok: true, id: file.getId() });
   } catch (err) {
@@ -304,7 +313,7 @@ function dims_(folderIds) {
   return out;
 }
 
-function start_(req) {
+function start_(req, who) {
   const size = Number(req.size);
   if (!req.name || !(size > 0) || size > BIG_MAX) return { ok: false, error: 'bad size' };
   if (!isImage_(Utilities.base64Decode(req.head || ''))) return { ok: false, error: 'not a photo' };
@@ -329,7 +338,7 @@ function start_(req) {
   const loc = h.Location || h.location;
   if (!loc) return { ok: false, error: 'no session' };
   const key = Utilities.getUuid();
-  CacheService.getScriptCache().put('up_' + key, JSON.stringify({ loc: loc, size: size }), 21600);
+  CacheService.getScriptCache().put('up_' + key, JSON.stringify({ loc: loc, size: size, who: who, path: req.path || '' }), 21600);
   return origin ? { ok: true, key: key, piece: PIECE, url: loc } : { ok: true, key: key, piece: PIECE };
 }
 
@@ -370,7 +379,10 @@ function answer_(r, key) {
   const code = r.getResponseCode();
   if (code === 200 || code === 201) {
     const id = JSON.parse(r.getContentText()).id;
-    share_(DriveApp.getFileById(id));
+    const file = DriveApp.getFileById(id);
+    share_(file);
+    const s = session_(key);
+    if (s && s.who) logUpload_(s.who, s.path, file);
     const cache = CacheService.getScriptCache();
     cache.remove('list');
     cache.remove('up_' + key);
@@ -457,3 +469,110 @@ function clean_(s) {
 function json_(o) {
   return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
 }
+
+// ---- who may upload: an email address, confirmed with a code ---------------------
+// op 'code' emails a six-digit code; op 'verify' checks it and returns a pass, which the
+// upload page keeps for 30 days and sends with each upload. The pass is the address, an
+// expiry time and a signature made with a key only this script knows, so nothing needs storing.
+const PASS_DAYS = 30;
+const MAIL_PER_DAY = 90;                      // Gmail lets this account send 100 a day
+const EMAIL_RE = /^[^\s@<>(),;:"\[\]]+@[^\s@<>(),;:"\[\]]+\.[a-z]{2,}$/i;
+const emailIn_ = v => String(v || '').trim().toLowerCase().slice(0, 200);
+const hex_ = bytes => bytes.map(b => ((b + 256) % 256).toString(16).padStart(2, '0')).join('');
+
+// Run once from the editor after this part was added: Google then asks to allow sending email.
+function allowEmail() {
+  Logger.log('Emails left today: ' + MailApp.getRemainingDailyQuota());
+}
+
+function passKey_() {
+  const props = PropertiesService.getScriptProperties();
+  let k = props.getProperty('PASS_KEY');
+  if (!k) { k = Utilities.getUuid() + Utilities.getUuid(); props.setProperty('PASS_KEY', k); }
+  return k;
+}
+function sign_(text) { return hex_(Utilities.computeHmacSha256Signature(text, passKey_())); }
+function passFor_(email) {
+  const body = email + '|' + (Date.now() + PASS_DAYS * 864e5);
+  return Utilities.base64EncodeWebSafe(body, Utilities.Charset.UTF_8) + '.' + sign_(body);
+}
+// The confirmed address, or '' if the pass is missing, altered or out of date.
+function passOf_(pass) {
+  try {
+    const [b, sig] = String(pass || '').split('.');
+    if (!b || !sig) return '';
+    const body = Utilities.newBlob(Utilities.base64DecodeWebSafe(b)).getDataAsString('UTF-8');
+    if (sign_(body) !== sig) return '';
+    const i = body.lastIndexOf('|');
+    if (!(Number(body.slice(i + 1)) > Date.now())) return '';
+    return body.slice(0, i);
+  } catch (e) { return ''; }
+}
+
+function sendCode_(req) {
+  const email = emailIn_(req.email);
+  if (!EMAIL_RE.test(email)) return { ok: false, error: 'email' };
+  const cache = CacheService.getScriptCache();
+  if (cache.get('cw_' + email)) return { ok: false, error: 'wait' };          // one a minute
+  const sent = Number(cache.get('cn_' + email) || 0);
+  if (sent >= 5) return { ok: false, error: 'many' };                       // five an hour
+  const props = PropertiesService.getScriptProperties();
+  const day = 'mail:' + Utilities.formatDate(new Date(), 'GMT', 'yyyy-MM-dd');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const today = Number(props.getProperty(day) || 0);
+    if (today >= MAIL_PER_DAY || MailApp.getRemainingDailyQuota() < 2) return { ok: false, error: 'busy' };
+    props.setProperty(day, String(today + 1));
+  } finally { lock.releaseLock(); }
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  cache.put('cd_' + email, JSON.stringify({ h: sign_('code|' + email + '|' + code), tries: 0 }), 900);
+  cache.put('cw_' + email, '1', 60);
+  cache.put('cn_' + email, String(sent + 1), 3600);
+  MailApp.sendEmail({
+    to: email,
+    name: 'Myndir Ottós',
+    subject: 'Kóðinn þinn: ' + code,
+    body: 'Kóðinn til að senda inn myndir, myndbönd og tónlist tengd Ottó Tynes er:\n\n    ' + code +
+      '\n\nHann gildir í 15 mínútur. Ef þú baðst ekki um hann má hunsa þennan póst.\n'
+  });
+  return { ok: true };
+}
+
+function verify_(req) {
+  const email = emailIn_(req.email), code = String(req.code || '').replace(/\D/g, '');
+  const cache = CacheService.getScriptCache();
+  const v = cache.get('cd_' + email);
+  if (!v) return { ok: false, error: 'expired' };
+  const c = JSON.parse(v);
+  if (c.tries >= 5) { cache.remove('cd_' + email); return { ok: false, error: 'expired' }; }
+  if (sign_('code|' + email + '|' + code) !== c.h) {
+    c.tries++; cache.put('cd_' + email, JSON.stringify(c), 900);
+    return { ok: false, error: 'code' };
+  }
+  cache.remove('cd_' + email);
+  return { ok: true, pass: passFor_(email), email: email };
+}
+
+// Who sent what: one line per file in "otto – innsendingar", a text file beside the otto
+// folder (not inside it, so it never shows in the gallery). Only the account owner sees it.
+function logUpload_(who, path, file) {
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const lock = LockService.getScriptLock();
+    lock.waitLock(20000);
+    try {
+      let log = null;
+      const id = props.getProperty('LOG_ID');
+      if (id) { try { log = DriveApp.getFileById(id); if (log.isTrashed()) log = null; } catch (e) { log = null; } }
+      if (!log) {
+        log = DriveApp.createFile(FOLDER_NAME + ' – innsendingar.txt', 'Tími (GMT)\tNetfang\tSkrá\tDrive-auðkenni\n', 'text/plain');
+        props.setProperty('LOG_ID', log.getId());
+      }
+      const when = Utilities.formatDate(new Date(), 'GMT', 'yyyy-MM-dd HH:mm');
+      const name = (path ? clean_(path) + '/' : '') + file.getName();
+      log.setContent(log.getBlob().getDataAsString('UTF-8') + [when, who, name, file.getId()].join('\t') + '\n');
+    } finally { lock.releaseLock(); }
+  } catch (e) {}
+}
+
